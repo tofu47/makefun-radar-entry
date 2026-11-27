@@ -1,4 +1,4 @@
-// Token Radar (radar-2): a program that reads the sealed snapshot and hands in a ranked board.
+// Token Radar (radar-3): a program that reads the sealed snapshot and hands in a ranked board.
 //
 //   node main.ts --input <snapshot.json|directory> [--output <dir>]
 //
@@ -86,7 +86,7 @@ for (const name of shots) {
 writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }));
 
 process.stdout.write(
-  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
+  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside; ${radar.scope.pre_token} pre-token in all, ${radar.scope.excluded} left out by the house rule)\n` +
     `token radar: top of the board is ${board[0]!.name} (${board[0]!.slug}) at ${fmtUsd(board[0]!.implied_value_usd)} implied value\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dashFiles.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );
