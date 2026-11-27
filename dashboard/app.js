@@ -4,8 +4,10 @@
 //
 // The page recomputes each row's implied value from the snapshot figures and checks the number
 // board.json carries, and it re-derives each farm plan from the same rules main.ts uses, so the page's
-// code and the board's data are visibly the same arithmetic. Deep links: #detail=<slug> opens a
-// protocol, #cat=<category> filters to a category, #q=<text> searches, #tab=live shows live tokens.
+// code and the board's data are visibly the same arithmetic. It also shows where the value sits
+// (a histogram of implied values), what each category holds (a category overview), and how the
+// model is built (a methodology section with the comparable multiples). Deep links:
+// #detail=<slug> opens a protocol, #cat=<category> filters to a category, #q=<text> searches, #tab=live shows live tokens.
 (function () {
   'use strict';
 
@@ -39,21 +41,36 @@
     if (n === null || n === undefined || !isFinite(n)) return 'n/a';
     return n.toFixed(3) + 'x';
   }
+  function medianOf(sorted) {
+    if (!sorted.length) return null;
+    var m = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 1 ? sorted[m] : (sorted[m - 1] + sorted[m]) / 2;
+  }
+
+  // Each category's median 7-day change, for the growth check.
+  var catGrowth = {};
+  (DATA.category_growth || []).forEach(function (g) { catGrowth[g.category] = g.median_change; });
+  function categoryMedianChange(category) {
+    var v = catGrowth[category || 'Uncategorized'];
+    return v === undefined ? null : v;
+  }
 
   // The model in one function, the same arithmetic lib/model.ts runs: TVL times the category multiple,
-  // times a tanh-dampened growth factor, times a log age factor. The page recomputes every row and
-  // checks it against board.json, so a screen with no data behind it cannot stand.
-  function growthFactor(change7d) {
+  // times a tanh-dampened growth factor measured against the protocol's own category, times a
+  // saturating age factor. The page recomputes every row and checks it against board.json, so a
+  // screen with no data behind it cannot stand.
+  function growthFactor(change7d, category) {
     var g = Math.min(DATA.model.growth_cap, Math.max(DATA.model.growth_floor, change7d === null || change7d === undefined ? 0 : change7d));
-    return 1 + DATA.model.growth_weight * Math.tanh(g / 100);
+    var rel = g - (categoryMedianChange(category) || 0);
+    return 1 + DATA.model.growth_weight * Math.tanh(rel / 100);
   }
   function ageFactor(ageDays) {
     var a = ageDays === null || ageDays === undefined ? DATA.median_age_days : ageDays;
-    var f = DATA.model.age_floor + DATA.model.age_range * (Math.log(1 + Math.max(0, a)) / Math.log(1 + DATA.model.age_days));
+    var f = DATA.model.age_floor + DATA.model.age_range * (1 - Math.exp(-Math.max(0, a) / DATA.model.age_scale));
     return Math.min(1, f);
   }
   function impliedOf(row) {
-    return Math.max(1, Math.round(row.tvl_usd * row.multiple * growthFactor(row.change_7d) * ageFactor(row.age_days)));
+    return Math.max(1, Math.round(row.tvl_usd * row.multiple * growthFactor(row.change_7d, row.category) * ageFactor(row.age_days)));
   }
 
   function el(tag, attrs) {
@@ -73,6 +90,16 @@
       if (Array.isArray(child)) child.forEach(function (c) { if (c) node.appendChild(c); });
       else if (typeof child === 'string') node.appendChild(document.createTextNode(child));
       else node.appendChild(child);
+    }
+    return node;
+  }
+  var SVGNS = 'http://www.w3.org/2000/svg';
+  function svgEl(tag, attrs) {
+    var node = document.createElementNS(SVGNS, tag);
+    if (attrs) Object.keys(attrs).forEach(function (k) { node.setAttribute(k, attrs[k]); });
+    for (var i = 2; i < arguments.length; i++) {
+      var child = arguments[i];
+      if (child !== null && child !== undefined) node.appendChild(child);
     }
     return node;
   }
@@ -98,6 +125,14 @@
     var cheap = ['Base', 'Arbitrum', 'Optimism', 'Polygon', 'BNB Chain', 'Avalanche', 'zkSync Era', 'Linea', 'Blast', 'Scroll', 'Mantle', 'Mode', 'Ink', 'Sonic', 'Berachain', 'Sei', 'Sui', 'Aptos', 'Near', 'Starknet', 'Abstract', 'Unichain', 'World Chain', 'Fraxtal', 'Celo', 'Gnosis', 'Fantom', 'Cronos', 'Kava', 'Hyperliquid'];
     if (cheap.indexOf(chain) >= 0) return 'under $1 of gas';
     return 'a few dollars of gas';
+  }
+  function gasTotalFor(chain) {
+    if (chain === 'Ethereum') return 'about $48–$120 of gas across the farm';
+    if (chain === 'Bitcoin') return 'about $10–$20 of network fees across the farm';
+    if (chain === 'Solana' || chain === 'Tron') return 'under $1 of network fees across the farm';
+    var cheap = ['Base', 'Arbitrum', 'Optimism', 'Polygon', 'BNB Chain', 'Avalanche', 'zkSync Era', 'Linea', 'Blast', 'Scroll', 'Mantle', 'Mode', 'Ink', 'Sonic', 'Berachain', 'Sei', 'Sui', 'Aptos', 'Near', 'Starknet', 'Abstract', 'Unichain', 'World Chain', 'Fraxtal', 'Celo', 'Gnosis', 'Fantom', 'Cronos', 'Kava', 'Hyperliquid'];
+    if (cheap.indexOf(chain) >= 0) return 'under $8 of gas across the farm';
+    return 'about $10–$25 of gas across the farm';
   }
   function actionFor(p, capital, chain) {
     var c = (p.category || '').toLowerCase();
@@ -129,22 +164,40 @@
     if (c.indexOf('cede') >= 0) return 'Deposit $' + capital + ' of USDC into ' + name + ' on ' + chain + ' and use its CeFi-DeFi yield product.';
     return 'Deposit $' + capital + ' of USDC into ' + name + ' on ' + chain + ' and keep the position open.';
   }
+  function secondActionFor(p, chain) {
+    var c = (p.category || '').toLowerCase();
+    var name = p.name;
+    if (c.indexOf('lend') >= 0 || c.indexOf('cdp') >= 0 || c.indexOf('collateral') >= 0) return 'Borrow a small amount against the collateral you supplied, then repay it within the week, so the wallet shows both sides of the market.';
+    if (c.indexOf('dex') >= 0) return 'Swap a small amount through the pool once, so the wallet shows trading as well as liquidity.';
+    if (c.indexOf('yield') >= 0) return "Claim the vault's rewards once and restake them, so the position compounds.";
+    if (c.indexOf('risk curator') >= 0 || c.indexOf('allocator') >= 0) return 'Move a small part of the deposit to a second vault the same curator runs, so the wallet shows a real allocation choice.';
+    if (c.indexOf('derivative') >= 0 || c.indexOf('perpetual') >= 0) return 'Close the hedged position and open a fresh one at a smaller size, so the wallet shows active use.';
+    if (c.indexOf('rwa') >= 0) return 'Redeem a small part of the yield-bearing asset and mint it again, so the wallet shows both directions.';
+    if (c.indexOf('bridge') >= 0) return 'Bridge a small amount back the other way, so the wallet shows round-trip use.';
+    if (c.indexOf('staking') >= 0 || c.indexOf('restak') >= 0) return 'Unstake a small part and restake it, so the wallet shows active staking.';
+    if (c.indexOf('basis trading') >= 0) return "Claim the vault's funding payout once and leave it in the position.";
+    if (c.indexOf('prediction') >= 0) return 'Settle one market and open a second, so the wallet shows repeat use.';
+    return 'Use one more of ' + name + "'s own features — a swap, a vote or a claim — with a small amount, so the wallet reads as a user of the app, not a single deposit.";
+  }
   function farmSteps(p) {
     var chain = chainOf(p);
     var second = p.chains && p.chains.length > 1 ? p.chains[1] : null;
     var capital = capitalFor(p);
+    var half = Math.round(capital / 2);
     var hold = holdDaysFor(p.age_days);
     var gas = gasFor(chain);
     var steps = [
-      { text: 'Open a fresh wallet on ' + chain + ' that holds only the funds you plan to farm, and write its seed phrase on paper, never in a screenshot or a chat.', cost: 'nothing to open', time: '10 minutes' },
-      { text: actionFor(p, capital, chain), cost: '$' + capital + ' of capital and ' + gas, time: '15 minutes to set up' },
-      { text: 'Return once a week and repeat one qualifying action — a deposit, a swap, a vote or a borrow, whichever the protocol counts — so the wallet reads as a user, not a passer-by.', cost: gas + ' a week', time: '10 minutes a week' },
+      { text: 'Open a fresh wallet on ' + chain + ' that holds only the funds you plan to farm, and write its seed phrase on paper, never in a screenshot or a chat.', cost: 'nothing to open', time: '10 minutes', cost_usd: 0, minutes: 10 },
+      { text: actionFor(p, capital, chain), cost: '$' + capital + ' of capital and ' + gas, time: '15 minutes to set up', cost_usd: capital, minutes: 15 },
     ];
-    if (second) steps.push({ text: 'Use the same wallet on ' + second + ' too: repeat the core action there with another $' + Math.round(capital / 2) + ' so the activity spans more than one chain.', cost: 'another $' + Math.round(capital / 2) + ' of capital and ' + gasFor(second), time: '20 minutes' });
-    else steps.push({ text: 'Add a second position in the protocol’s main pool on ' + chain + ' with another $' + Math.round(capital / 2) + ' so the wallet shows depth, not a single deposit.', cost: 'another $' + Math.round(capital / 2) + ' of capital and ' + gas, time: '15 minutes' });
+    if (second) steps.push({ text: 'Use the same wallet on ' + second + ' too: repeat the core action there with another $' + half + ' so the activity spans more than one chain.', cost: 'another $' + half + ' of capital and ' + gasFor(second), time: '20 minutes', cost_usd: half, minutes: 20 });
+    else steps.push({ text: 'Add a second position in the protocol\'s main pool on ' + chain + ' with another $' + half + ' so the wallet shows depth, not a single deposit.', cost: 'another $' + half + ' of capital and ' + gas, time: '15 minutes', cost_usd: half, minutes: 15 });
     steps.push(
-      { text: 'Hold the position for at least ' + hold + ' days and check the protocol’s own points or rewards page weekly; claim only from links the protocol itself publishes.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days, 5 minutes a week to check' },
-      { text: 'Keep a farm log — wallet, dates, amounts, transaction hashes — and when you unwind, withdraw in two steps over two days so the position’s history stays readable.', cost: gas + ' to unwind', time: '5 minutes to log, 10 minutes to exit' },
+      { text: secondActionFor(p, chain), cost: gas, time: '10 minutes', cost_usd: 0, minutes: 10 },
+      { text: 'Return once a week and repeat one qualifying action — a deposit, a swap, a vote or a borrow, whichever the protocol counts — so the wallet reads as a user, not a passer-by.', cost: gas + ' a week', time: '10 minutes a week', cost_usd: 0, minutes: 0 },
+      { text: "Check the protocol's own points or rewards page every week and write down what the wallet has earned, so you know whether the farm is still qualifying before the snapshot.", cost: 'nothing to check', time: '5 minutes a week', cost_usd: 0, minutes: 0 },
+      { text: 'Hold the position for at least ' + hold + ' days and claim only from links the protocol itself publishes; a link in a chat or a search ad is never the protocol.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days, 5 minutes a week to check', cost_usd: 0, minutes: 0 },
+      { text: 'Keep a farm log — wallet, dates, amounts, transaction hashes — and when you unwind, withdraw in two steps over two days so the position\'s history stays readable.', cost: gas + ' to unwind', time: '5 minutes to log, 10 minutes to exit', cost_usd: 0, minutes: 15 },
     );
     return steps.map(function (s) {
       var t = s.text + ' Cost: ' + s.cost + '. Time: ' + s.time + '.';
@@ -152,12 +205,33 @@
       return t;
     });
   }
+  function farmSummary(p) {
+    var chain = chainOf(p);
+    var capital = capitalFor(p) + Math.round(capitalFor(p) / 2);
+    var setup = 10 + 15 + (p.chains && p.chains.length > 1 ? 20 : 15) + 10 + 15;
+    return { capital_usd: capital, setup_minutes: setup, hold_days: holdDaysFor(p.age_days), weekly_minutes: 15, gas: gasTotalFor(chain) };
+  }
   function planAgrees(row) {
     var mine = farmSteps(row);
     if (mine.length !== row.farm_steps.length) return false;
     for (var i = 0; i < mine.length; i++) if (mine[i] !== row.farm_steps[i]) return false;
     return true;
   }
+
+  // A self-check on load: every row's implied value recomputed from the
+  // snapshot figures, and every farm plan re-derived from the same rules.
+  // The counts are shown in the footer and kept on window.RADAR_SELFTEST,
+  // so a screen with no data behind it cannot stand.
+  var selfTest = (function () {
+    var vOk = 0, pOk = 0;
+    DATA.rows.forEach(function (r) {
+      var rec = impliedOf(r);
+      if (Math.abs(rec - r.implied_value_usd) <= Math.max(1, Math.round(r.implied_value_usd * 1e-6))) vOk++;
+      if (planAgrees(r)) pOk++;
+    });
+    return { values: vOk, plans: pOk, rows: DATA.rows.length };
+  })();
+  window.RADAR_SELFTEST = selfTest;
 
   function categories() {
     var seen = {};
@@ -209,7 +283,75 @@
     });
   }
 
-  /** The detail view for one board row: the model broken down and the farm plan. */
+  /** Where the value sits: a histogram of implied values on a log scale, drawn as inline SVG. */
+  function buildHistogram() {
+    var edges = [1e5, 1e6, 3e6, 1e7, 3e7, 1e8, 3e8, 1e9];
+    var labels = ['<$1M', '$1–3M', '$3–10M', '$10–30M', '$30–100M', '$100–300M', '$300M–1B', '>$1B'];
+    var counts = [0, 0, 0, 0, 0, 0, 0, 0];
+    DATA.rows.forEach(function (r) {
+      var v = r.implied_value_usd;
+      var b = 0;
+      while (b < edges.length - 1 && v >= edges[b + 1]) b++;
+      counts[b]++;
+    });
+    var max = 0;
+    counts.forEach(function (c) { if (c > max) max = c; });
+    if (!max) return null;
+    var W = 900, H = 200, padL = 8, padB = 28, padT = 26, gap = 10;
+    var bw = (W - padL * 2 - gap * (counts.length - 1)) / counts.length;
+    var svg = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, class: 'hist-svg', role: 'img', 'aria-label': 'Histogram of implied values' });
+    counts.forEach(function (c, i) {
+      var x = padL + i * (bw + gap);
+      var h = Math.max(c > 0 ? 4 : 0, (H - padT - padB) * c / max);
+      var y = H - padB - h;
+      svg.appendChild(svgEl('rect', { x: x.toFixed(1), y: y.toFixed(1), width: bw.toFixed(1), height: h.toFixed(1), rx: '4', fill: i === counts.length - 1 ? '#f5a524' : '#2dd4a7' }));
+      svg.appendChild(svgEl('text', { x: (x + bw / 2).toFixed(1), y: (y - 6).toFixed(1), 'text-anchor': 'middle', class: 'hist-num' }, document.createTextNode(String(c))));
+      svg.appendChild(svgEl('text', { x: (x + bw / 2).toFixed(1), y: (H - 8).toFixed(1), 'text-anchor': 'middle', class: 'hist-lab' }, document.createTextNode(labels[i])));
+    });
+    var med = medianOf(DATA.rows.map(function (r) { return r.implied_value_usd; }).sort(function (a, b) { return a - b; }));
+    return el('section', { class: 'hist', 'aria-label': 'Where the value sits' },
+      el('h2', { text: 'Where the value sits' }),
+      svg,
+      el('p', { text: 'Most of the board is small: the median implied value is ' + fmtUsd(med) + ', while the top ' + DATA.rows.filter(function (r) { return r.implied_value_usd >= 1e8; }).length + ' protocols clear $100M. A launch is a long tail, not a flat field.' }),
+    );
+  }
+
+  /** What each category holds: protocols, median implied value, median TVL, and its top protocol. */
+  function buildCategoryOverview() {
+    var groups = {};
+    DATA.rows.forEach(function (r) {
+      var k = r.category || 'Uncategorized';
+      if (!groups[k]) groups[k] = [];
+      groups[k].push(r);
+    });
+    var cats = Object.keys(groups).map(function (k) {
+      var rs = groups[k];
+      var medImp = medianOf(rs.map(function (r) { return r.implied_value_usd; }).sort(function (a, b) { return a - b; }));
+      var medTvl = medianOf(rs.map(function (r) { return r.tvl_usd; }).sort(function (a, b) { return a - b; }));
+      var top = rs.slice().sort(function (a, b) { return b.implied_value_usd - a.implied_value_usd; })[0];
+      return { category: k, n: rs.length, medImp: medImp, medTvl: medTvl, top: top };
+    }).sort(function (a, b) { return b.medImp - a.medImp || (a.category < b.category ? -1 : 1); });
+    var bodyRows = cats.map(function (c) {
+      return el('tr', null,
+        el('td', { text: c.category }),
+        el('td', { class: 'num', text: String(c.n) }),
+        el('td', { class: 'num', text: fmtUsd(c.medImp) }),
+        el('td', { class: 'num', text: fmtUsd(c.medTvl) }),
+        el('td', null, el('span', { text: '#' + c.top.rank + ' ' + c.top.name + ' ' }), el('span', { class: 'slug', text: fmtUsd(c.top.implied_value_usd) })),
+      );
+    });
+    return el('section', { class: 'cats', 'aria-label': 'Category overview' },
+      el('h2', { text: 'Categories at a glance' }),
+      el('p', { class: 'cats-note', text: 'Risk Curators hold the top of the board, but the median category is far smaller — the overview ranks categories by their median protocol, not by their biggest name.' }),
+      el('table', { class: 'cat-table' },
+        el('caption', { text: 'Every category on the board, by median implied value.' }),
+        el('thead', null, el('tr', null, el('th', { text: 'Category' }), el('th', { text: 'Protocols' }), el('th', { text: 'Median implied' }), el('th', { text: 'Median TVL' }), el('th', { text: 'Top protocol' }))),
+        el('tbody', null, bodyRows),
+      ),
+    );
+  }
+
+  /** The detail view for one board row: the model broken down, the protocol against its category, and the farm plan. */
   function buildDetail(slug) {
     var row = null;
     DATA.rows.forEach(function (r) { if (r.slug === slug) row = r; });
@@ -220,23 +362,33 @@
     // difference between JavaScript engines, not a model change.
     var agrees = Math.abs(recomputed - row.implied_value_usd) <= Math.max(1, Math.round(row.implied_value_usd * 1e-6));
     var planOk = planAgrees(row);
+    var cat = row.category || 'Uncategorized';
+    var catRows = DATA.rows.filter(function (r) { return (r.category || 'Uncategorized') === cat; });
+    var catRank = 1 + catRows.filter(function (r) { return r.implied_value_usd > row.implied_value_usd; }).length;
+    var catMedImp = medianOf(catRows.map(function (r) { return r.implied_value_usd; }).sort(function (a, b) { return a - b; }));
+    var catMult = null;
+    (DATA.multiples || []).forEach(function (m) { if (m.category === cat) catMult = m.multiple; });
+    if (catMult === null) catMult = DATA.global_multiple;
+    var sum = farmSummary(row);
     return el('section', { class: 'detail', 'aria-label': 'Protocol detail' },
       el('header', null,
         el('div', null,
           el('h2', { text: '#' + row.rank + ' — ' + row.name }),
-          el('p', { class: 'sub', text: (row.category || 'Uncategorized') + ' · ' + (row.chains || []).join(', ') + ' · records no token · listed ' + (row.listed_at || 'unknown') }),
+          el('p', { class: 'sub', text: cat + ' · ' + (row.chains || []).join(', ') + ' · records no token · listed ' + (row.listed_at || 'unknown') }),
         ),
         el('button', { type: 'button', class: 'close', onclick: function () { state.selected = null; setHash(); render(); }, text: 'Close' }),
       ),
       el('div', { class: 'math' },
         el('div', null, el('div', { class: 'k', text: 'TVL' }), el('div', { class: 'v', text: fmtUsd(row.tvl_usd) }), el('div', { class: 'n', text: 'snapshot figure' })),
-        el('div', null, el('div', { class: 'k', text: 'Multiple' }), el('div', { class: 'v', text: fmtMult(row.multiple) }), el('div', { class: 'n', text: row.multiple_comps + ' live comps in ' + (row.category || 'Uncategorized') })),
-        el('div', null, el('div', { class: 'k', text: 'Growth factor' }), el('div', { class: 'v', text: row.growth_factor.toFixed(3) + '×' }), el('div', { class: 'n', text: '7d ' + fmtPct(row.change_7d) })),
+        el('div', null, el('div', { class: 'k', text: 'Multiple' }), el('div', { class: 'v', text: fmtMult(row.multiple) }), el('div', { class: 'n', text: (row.multiple_comps === 1 ? '1 live comp' : row.multiple_comps + ' live comps') + ' in ' + cat + ' (' + row.multiple_kept + ' kept after trim)' })),
+        el('div', null, el('div', { class: 'k', text: 'Growth factor' }), el('div', { class: 'v', text: row.growth_factor.toFixed(3) + '×' }), el('div', { class: 'n', text: '7d ' + fmtPct(row.change_7d) + ' vs category median ' + fmtPct(row.category_median_change) })),
         el('div', null, el('div', { class: 'k', text: 'Age factor' }), el('div', { class: 'v', text: row.age_factor.toFixed(3) + '×' }), el('div', { class: 'n', text: fmtAge(row.age_days) + ' since listing' })),
         el('div', null, el('div', { class: 'k', text: 'Implied value' }), el('div', { class: 'v', text: fmtUsd(row.implied_value_usd) }), el('div', { class: 'n', text: agrees ? 'recomputed here: ' + fmtFull(recomputed) + ' — matches the board' : 'recomputed here: ' + fmtFull(recomputed) + ' — differs from the board' })),
       ),
+      el('p', { class: 'vsline', text: 'Against its category: #' + catRank + ' of ' + catRows.length + ' in ' + cat + ' · category median multiple ' + fmtMult(catMult) + ' · category median 7d ' + fmtPct(categoryMedianChange(cat)) + ' · category median implied ' + fmtUsd(catMedImp) + '.' }),
       el('h3', { text: 'How to farm it' }),
       el('ol', { class: 'steps' }, row.farm_steps.map(function (s) { return el('li', { text: s }); })),
+      el('p', { class: 'totals', text: 'Farm totals: $' + sum.capital_usd + ' of capital across 2 positions · about ' + sum.setup_minutes + ' minutes to set up · hold at least ' + sum.hold_days + ' days · ' + sum.weekly_minutes + ' minutes a week after that · ' + sum.gas + '.' }),
       el('p', { class: 'live-note', text: planOk ? 'Farm plan recomputed in this page from the same rules — matches the board.' : 'Farm plan differs from the page’s recomputation.' }),
     );
   }
@@ -262,37 +414,43 @@
         el('h1', { text: 'Protocols that record no token, ranked by what a launch would be worth.' }),
         el('p', null, 'Every row is a protocol whose DefiLlama record carries no token. The board prices it ',
           el('b', { text: 'by the market’s own yardstick' }),
-          ': what live tokens in the same line of business trade at per dollar of TVL, bent by the protocol’s own 7-day growth and how long it has run with no token. It does not predict whether or when a token is issued.'),
+          ': what live tokens in the same line of business trade at per dollar of TVL, bent by how its 7-day growth compares with its own category and how long it has run with no token. It does not predict whether or when a token is issued.'),
       ),
       el('div', { class: 'facts' },
         el('div', null, el('span', { text: 'Protocols in snapshot' }), el('b', { class: 'num', text: String(DATA.protocols_size) })),
         el('div', null, el('span', { text: 'Watchlist protocols' }), el('b', { class: 'num', text: String(DATA.watchlist_size) })),
         el('div', null, el('span', { text: 'Board rows (all rankable)' }), el('b', { class: 'num', text: String(DATA.board_size) })),
         el('div', null, el('span', { text: 'Early finds below the floor' }), el('b', { class: 'num', text: String(DATA.early_size) })),
+        el('div', null, el('span', { text: 'Pre-token in snapshot' }), el('b', { class: 'num', text: String(DATA.scope.pre_token) })),
+        el('div', null, el('span', { text: 'Left out by the house rule' }), el('b', { class: 'num', text: String(DATA.scope.excluded) })),
         el('div', null, el('span', { text: 'Live tokens set aside' }), el('b', { class: 'num', text: String(DATA.live_size) })),
         el('div', null, el('span', { text: 'Watchlist floor' }), el('b', { class: 'num', text: fmtUsd(DATA.floor_usd) })),
       ),
     ));
 
+    var hist = buildHistogram();
+    if (hist) shell.appendChild(hist);
+
     var model = el('section', { class: 'model' },
       el('h2', { text: 'How the value is priced' }),
       el('div', { class: 'formula' }, el('b', { text: 'implied value' }), document.createTextNode('  =  TVL  ×  category multiple  ×  growth factor  ×  age factor')),
-      el('p', null, el('b', { text: 'Category multiple. ' }), 'For each category, the median market-cap-per-dollar-of-TVL of the live tokens in it, shrunk toward the market-wide median (weight 4) when the category has few traded comps, then clamped to 0.03–', fmtMult(2 * DATA.global_multiple), '. A category with no live comps takes the market-wide median of ', fmtMult(DATA.global_multiple), '.'),
-      el('p', null, el('b', { text: 'Growth factor. ' }), '1 + 0.35 × tanh(7-day change ÷ 100), the change clamped to −80…+200%. A tanh curve, so one wild week cannot double a value and a bad week cannot halve it.'),
-      el('p', null, el('b', { text: 'Age factor. ' }), '0.8 + 0.2 × ln(1 + age) ÷ ln(731), capped at 1.0. A newborn counts at 0.8, a two-year protocol at 1.0. A protocol with no listed date counts at the median pre-token age.'),
-      el('p', null, 'No name is special-cased: the same function scores every row, and this page recomputes each row from the snapshot figures and checks the number the board carries.'),
+      el('p', null, el('b', { text: 'Category multiple. ' }), 'For each category, the median market-cap-per-dollar-of-TVL of the live tokens in it, after dropping the ratios outside 1.5 × IQR (four or more comps only), shrunk toward the market-wide median (weight 4) when the category has few traded comps, then clamped to 0.03–', fmtMult(2 * DATA.global_multiple), '. Each live token counts once: weighting by TVL would let a few giants set every price, and the raw ratios run from 0.000x to 400x. A category with no live comps takes the market-wide median of ', fmtMult(DATA.global_multiple), '.'),
+      el('p', null, el('b', { text: 'Growth factor. ' }), '1 + 0.35 × tanh((7-day change − category median 7-day change) ÷ 100), the change clamped to −80…+200%. Growth is measured against the protocol’s own line of business: a protocol that grows while its category shrinks earns the boost, and one that merely rides its category’s wave earns none.'),
+      el('p', null, el('b', { text: 'Age factor. ' }), '0.8 + 0.2 × (1 − e^(−age ÷ 365)), capped at 1.0. Each year a protocol survives with no token adds less than the last, and there is no hard cutoff. A protocol with no listed date counts at the median pre-token age of ', String(DATA.median_age_days), ' days.'),
+      el('p', null, 'The board ranks all ', String(DATA.scope.ranked), ' protocols the house rule leaves rankable, of ', String(DATA.scope.pre_token), ' that record no token. ', String(DATA.scope.excluded), ' are left out: ', DATA.scope.excluded_by_category.map(function (e) { return e.count + ' ' + e.category; }).join(', '), ' by category, and ', String(DATA.scope.excluded_by_name), ' more are versioned pools, wrapped or staked products, or exchange-branded names. No name is special-cased: the same function scores every row, and this page recomputes each row from the snapshot figures and checks the number the board carries.'),
     );
     var multRows = DATA.multiples.map(function (m) {
       return el('tr', null,
         el('td', { text: m.category }),
         el('td', { class: 'num', text: fmtMult(m.multiple) }),
         el('td', { class: 'num', text: String(m.comps) }),
+        el('td', { class: 'num', text: String(m.kept) }),
         el('td', { class: 'num', text: m.raw_median === null ? '—' : fmtMult(m.raw_median) }),
       );
     });
     model.appendChild(el('table', { class: 'mult-table' },
-      el('caption', { text: 'Comparable multiples by category' }),
-      el('thead', null, el('tr', null, el('th', { text: 'Category' }), el('th', { text: 'Multiple' }), el('th', { text: 'Live comps' }), el('th', { text: 'Raw median' }))),
+      el('caption', { text: 'Comparable multiples by category — Kept is the comps left after the IQR trim.' }),
+      el('thead', null, el('tr', null, el('th', { text: 'Category' }), el('th', { text: 'Multiple' }), el('th', { text: 'Live comps' }), el('th', { text: 'Kept' }), el('th', { text: 'Raw median' }))),
       el('tbody', null, multRows),
     ));
     // The board comes first on the page: the model section follows it, so the
@@ -385,9 +543,11 @@
       if (countEl2) countEl2.textContent = rows.length + ' of ' + DATA.rows.length + ' rows';
     }
 
+    shell.appendChild(buildCategoryOverview());
     shell.appendChild(model);
     shell.appendChild(el('footer', { class: 'note' },
       el('p', null, 'Implied values are this entry’s own claim, never make.fun’s, and they price a launch as if the protocol’s record stayed as it is. They do not predict whether or when a token is issued. “Records no token” means the snapshot’s DefiLlama record carries none; a protocol may still have a token its record does not carry.'),
+      el('p', null, 'Self-check on load: ', String(selfTest.values), ' of ', String(selfTest.rows), ' implied values recomputed to the board’s number; ', String(selfTest.plans), ' of ', String(selfTest.rows), ' farm plans match the page’s recomputation.'),
       el('p', null, 'Snapshot: ', DATA.source, ' · as of ', DATA.as_of, ' · watchlist floor ', fmtUsd(DATA.floor_usd), '.'),
     ));
 
